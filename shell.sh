@@ -15,7 +15,7 @@ Commands:
   logs [tail_lines]       Follow the service's docker logs (default: 100)
   access-logs [tail]      Follow gunicorn's access log in the container (default: 100)
   error-logs [tail]       Follow gunicorn's error log in the container (default: 100)
-  restart                 Restart the service (scale to 0, then back)
+  restart                 Restart the service, with no gap where its settings allow it
   scale <replicas>        Scale the service to the given replica count
 
 Gunicorn writes access.log and error.log to a volume inside the container, so they
@@ -157,23 +157,45 @@ elif [ "$COMMAND" == "access-logs" ] || [ "$COMMAND" == "error-logs" ]; then
     "exec tail -n $TAIL_LINES -f \"\${GUNICORN_LOGS_FOLDER:-/var/log/gunicorn}/$LOG_FILE\""
 
 elif [ "$COMMAND" == "restart" ]; then
-  # Get current replica count before stopping
-  CURRENT_REPLICAS=$(docker service ls --filter "name=${FULL_SERVICE_NAME}" --format "{{.Replicas}}" | cut -d'/' -f2)
+  # A service that starts its new task first, and publishes no port straight on the host (two tasks
+  # can't share one), can be replaced with no gap: swarm keeps the old task serving until the new one
+  # is healthy. Everything else, like beat, which must never run twice, is stopped before it starts.
+  UPDATE_ORDER=$(docker service inspect "$FULL_SERVICE_NAME" \
+    --format '{{if .Spec.UpdateConfig}}{{.Spec.UpdateConfig.Order}}{{end}}')
+  HOST_PORTS=$(docker service inspect "$FULL_SERVICE_NAME" \
+    --format '{{if .Endpoint.Ports}}{{range .Endpoint.Ports}}{{if eq (print .PublishMode) "host"}}{{.PublishedPort}} {{end}}{{end}}{{end}}')
+  REPLICAS=$(docker service inspect "$FULL_SERVICE_NAME" \
+    --format '{{if .Spec.Mode.Replicated}}{{.Spec.Mode.Replicated.Replicas}}{{end}}')
 
-  if [ -z "$CURRENT_REPLICAS" ] || [ "$CURRENT_REPLICAS" -lt 1 ]; then
-    CURRENT_REPLICAS=1
+  if [ "$UPDATE_ORDER" == "start-first" ] && [ -z "$HOST_PORTS" ] && [ "${REPLICAS:-1}" != "0" ]; then
+    echo "Replacing '$FULL_SERVICE_NAME' without stopping it first..."
+    docker service update --force --detach=false "$FULL_SERVICE_NAME" || true
+    # The command also exits 0 after a rollback, so ask swarm whether the new task really took over.
+    UPDATE_STATE=$(docker service inspect "$FULL_SERVICE_NAME" --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{end}}')
+    if [ "$UPDATE_STATE" != "completed" ]; then
+      echo "The new '$FULL_SERVICE_NAME' never got healthy ($UPDATE_STATE). The old one is still serving." >&2
+      exit 1
+    fi
+    echo "Service restarted."
+  else
+    # Get current replica count before stopping
+    CURRENT_REPLICAS=$(docker service ls --filter "name=${FULL_SERVICE_NAME}" --format "{{.Replicas}}" | cut -d'/' -f2)
+
+    if [ -z "$CURRENT_REPLICAS" ] || [ "$CURRENT_REPLICAS" -lt 1 ]; then
+      CURRENT_REPLICAS=1
+    fi
+
+    echo "Restarting service '$FULL_SERVICE_NAME'..."
+    echo "Stopping service..."
+    docker service scale "${FULL_SERVICE_NAME}=0"
+
+    echo "Waiting for service to stop..."
+    sleep 2
+
+    echo "Starting service with $CURRENT_REPLICAS replica(s)..."
+    docker service scale "${FULL_SERVICE_NAME}=${CURRENT_REPLICAS}"
+    echo "Service restarted."
   fi
-
-  echo "Restarting service '$FULL_SERVICE_NAME'..."
-  echo "Stopping service..."
-  docker service scale "${FULL_SERVICE_NAME}=0"
-
-  echo "Waiting for service to stop..."
-  sleep 2
-
-  echo "Starting service with $CURRENT_REPLICAS replica(s)..."
-  docker service scale "${FULL_SERVICE_NAME}=${CURRENT_REPLICAS}"
-  echo "Service restarted."
 
 elif [ "$COMMAND" == "scale" ]; then
   if [ -z "$3" ]; then
